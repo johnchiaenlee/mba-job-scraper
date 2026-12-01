@@ -59,7 +59,7 @@ def main() -> None:
     n = last - 1
     if n < 2:
         sys.exit("[stop] Nothing to reorder.")
-    if ws.get(f"N2:N{last}"):
+    if any(str(c).strip() for row in ws.get(f"N2:N{last}") for c in row):
         sys.exit("[stop] Helper column N is not empty.")
 
     posted = [r[0] if r else "" for r in ws.get(f"H2:H{last}")] + [""] * n
