@@ -470,6 +470,16 @@ def validate_result(result, title: str, desc: str) -> tuple[dict | None, str]:
     }, ""
 
 
+def newest_first(rows: list) -> list:
+    """Sort new rows by Posted date (column H, M/D/YYYY), newest first; undated rows last."""
+    def posted(row):
+        try:
+            return datetime.strptime(str(row[7]), "%m/%d/%Y")
+        except ValueError:
+            return datetime.min
+    return sorted(rows, key=posted, reverse=True)
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -553,9 +563,9 @@ def main() -> None:
 
         time.sleep(LLM_SLEEP_SEC)
 
-    # 5. Append qualifying rows to Google Sheet
+    # 5. Insert qualifying rows at the top of the sheet (newest first)
     if rows:
-        ws.append_rows(rows, value_input_option="USER_ENTERED")
+        ws.insert_rows(newest_first(rows), row=2, value_input_option="USER_ENTERED")
         print(f"\n✓ Added {len(rows)} new jobs to '{SHEET_TAB}'.")
     else:
         print("\nNo qualifying MBA jobs found to add.")

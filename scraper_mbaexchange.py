@@ -549,13 +549,38 @@ MBAEX_CLOSED_PHRASES = [
     "no longer accepting applications",
 ]
 
+def newest_first(rows: list) -> list:
+    """Sort new rows by Posted date (column H, M/D/YYYY), newest first; undated rows last."""
+    def posted(row):
+        try:
+            return datetime.strptime(str(row[7]), "%m/%d/%Y")
+        except ValueError:
+            return datetime.min
+    return sorted(rows, key=posted, reverse=True)
 
-async def check_mbaexchange_closed(page: Page, ws: gspread.Worksheet) -> list[dict]:
+
+def closed_updates_for(ws: gspread.Worksheet, urls: list) -> list[dict]:
+    """
+    Turn job URLs into "Closed" cell updates, looking up each URL's row right
+    before writing. New jobs are inserted at the top of the sheet, so a row
+    number read at the start of a long check can be stale by the time we write.
+    """
+    formulas = ws.get("B2:B5000", value_render_option="FORMULA")
+    rows_of = {}
+    for i, row in enumerate(formulas):
+        m = re.search(r'HYPERLINK\("([^"]+)"', str(row[0])) if row else None
+        if m:
+            rows_of.setdefault(m.group(1), []).append(i + 2)
+    return [{"range": f"E{r}", "values": [["Closed"]]} for u in urls for r in rows_of.get(u, [])]
+
+
+
+async def check_mbaexchange_closed(page: Page, ws: gspread.Worksheet) -> list[str]:
     """
     Using the already logged-in Playwright session, visit each existing
     Open MBA-Exchange row and check if the job has been removed.
 
-    Returns a list of gspread batch_update dicts for rows to mark Closed.
+    Returns the URLs of jobs to mark Closed (rows are looked up when writing).
     """
     # Read Status (E) and URL (B formula) columns
     try:
@@ -565,7 +590,7 @@ async def check_mbaexchange_closed(page: Page, ws: gspread.Worksheet) -> list[di
         print(f"  [warn] Could not read sheet for closed check: {ex}")
         return []
 
-    updates = []
+    closed_urls = []
     checked = 0
 
     for i, (b_row, e_row) in enumerate(zip(b_col, e_col)):
@@ -591,15 +616,15 @@ async def check_mbaexchange_closed(page: Page, ws: gspread.Worksheet) -> list[di
             await human_sleep(1.0, 2.0)
             body = (await page.content()).lower()
             if any(phrase in body for phrase in MBAEX_CLOSED_PHRASES):
-                updates.append({"range": f"E{sheet_row}", "values": [["Closed"]]})
+                closed_urls.append(url)
                 print(f"    → CLOSED")
             else:
                 print(f"    → Still open")
         except Exception as ex:
             print(f"    [warn] Could not load {url}: {ex}")
 
-    print(f"  MBA-Exchange closed check: {checked} checked, {len(updates)} closed")
-    return updates
+    print(f"  MBA-Exchange closed check: {checked} checked, {len(closed_urls)} closed")
+    return closed_urls
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -783,18 +808,19 @@ async def async_main() -> None:
         # 8b. Check existing Open MBA-Exchange rows for closure
         # Reuse the logged-in Playwright session before closing the browser.
         print("\nChecking existing Open MBA-Exchange rows for closure...")
-        close_updates = await check_mbaexchange_closed(page, ws)
+        closed_urls = await check_mbaexchange_closed(page, ws)
 
         await browser.close()
 
-    # 8. Write new jobs to sheet
+    # 8. Insert new jobs at the top of the sheet (newest first)
     if rows:
-        ws.append_rows(rows, value_input_option="USER_ENTERED")
+        ws.insert_rows(newest_first(rows), row=2, value_input_option="USER_ENTERED")
         print(f"\n✓ Added {len(rows)} new jobs from MBA-Exchange to '{SHEET_TAB}'.")
     else:
         print("\nNo qualifying MBA jobs found to add.")
 
-    # 9. Write closed-job updates
+    # 9. Write closed-job updates (rows looked up now, after the insert above)
+    close_updates = closed_updates_for(ws, closed_urls) if closed_urls else []
     if close_updates:
         ws.batch_update(close_updates)
         print(f"✓ Marked {len(close_updates)} MBA-Exchange jobs as Closed.")

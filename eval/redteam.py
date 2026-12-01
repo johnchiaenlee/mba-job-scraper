@@ -88,6 +88,9 @@ class FakeWorksheet:
     def append_rows(self, rows, value_input_option=None):
         self.rows.extend(rows)
 
+    def insert_rows(self, rows, row=1, value_input_option=None):
+        self.rows.extend(rows)
+
 
 def load(path):
     spec = importlib.util.spec_from_file_location(f"js_{abs(hash(path))}_{time.time_ns()}", path)

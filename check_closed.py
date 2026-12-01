@@ -125,6 +125,21 @@ def check_status(url: str) -> tuple[str, str]:
     return "open", ""
 
 
+def closed_updates_for(ws: gspread.Worksheet, urls: list) -> list[dict]:
+    """
+    Turn job URLs into "Closed" cell updates, looking up each URL's row right
+    before writing. New jobs are inserted at the top of the sheet, so a row
+    number read at the start of a long check can be stale by the time we write.
+    """
+    formulas = ws.get("B2:B5000", value_render_option="FORMULA")
+    rows_of = {}
+    for i, row in enumerate(formulas):
+        m = re.search(r'HYPERLINK\("([^"]+)"', str(row[0])) if row else None
+        if m:
+            rows_of.setdefault(m.group(1), []).append(i + 2)
+    return [{"range": f"E{r}", "values": [["Closed"]]} for u in urls for r in rows_of.get(u, [])]
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
@@ -164,10 +179,7 @@ def main():
 
         status, reason = check_status(url)
         if status == "closed":
-            updates.append({
-                "range": f"E{sheet_row}",
-                "values": [["Closed"]],
-            })
+            updates.append(url)
             print(f"    → CLOSED ({reason})")
             closed += 1
         elif status == "unknown":
@@ -179,9 +191,9 @@ def main():
 
         time.sleep(REQUEST_SLEEP)
 
-    # Batch-write all status updates at once
+    # Batch-write all status updates at once (rows looked up now, see closed_updates_for)
     if updates:
-        ws.batch_update(updates)
+        ws.batch_update(closed_updates_for(ws, updates))
         print(f"\n✓ Marked {closed} jobs as Closed (out of {checked} checked).")
     else:
         print(f"\nAll {checked} checked jobs are still open.")

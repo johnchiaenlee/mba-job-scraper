@@ -43,7 +43,7 @@ The result is a Google Sheet that refreshes before you wake up.
                     └─────────────────────────┘                                              ▼
                                                        ┌──────────────────────┐     ┌──────────────────┐
                                                        │   Google Sheet       │ ◀── │ Layer 2: Claude  │
-                                                       │   (append new rows)  │     │ Haiku classifier │
+                                                       │   (new rows on top)  │     │ Haiku classifier │
                                                        └──────────▲───────────┘     └──────────────────┘
                                                                   │
                     Mondays 7:00am PT → check_closed.py ──────────┘  (Open → Closed)
