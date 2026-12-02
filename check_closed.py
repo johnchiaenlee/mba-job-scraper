@@ -15,6 +15,10 @@ Signals that a job is closed:
 Rate-limited / errored checks (429, 999, 5xx, network) are retried, then
 counted as "unknown" and left Open. The run fails if too many are unknown,
 so a blocked run can't pass silently.
+
+Long runs: only jobs posted in the last MAX_AGE_DAYS are checked, results are
+saved every SAVE_EVERY checks, and the run stops cleanly after TIME_BUDGET_MIN
+(GitHub kills jobs at 6h), so a slow week never loses what it already found.
 """
 
 import json
@@ -22,6 +26,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timedelta
 
 import gspread
 import requests
@@ -37,6 +42,9 @@ RETRY_STATUSES  = {429, 999, 500, 502, 503, 504}  # 999 = LinkedIn bot block
 MAX_RETRIES     = 3
 RETRY_BACKOFF   = 30    # seconds, multiplied by attempt number
 MAX_UNKNOWN_PCT = 10    # fail the run if more than this % couldn't be checked
+MAX_AGE_DAYS    = 90    # skip jobs posted longer ago than this (column H)
+SAVE_EVERY      = 50    # write "Closed" results to the sheet every N checks
+TIME_BUDGET_MIN = 300   # stop checking after 5h; GitHub cancels the job at 6h
 
 CLOSED_PHRASES = [
     # LinkedIn
@@ -146,21 +154,41 @@ def main():
     print("\n=== Job Status Checker ===\n")
 
     ws = get_worksheet()
+    started = time.monotonic()
+    cutoff = datetime.now() - timedelta(days=MAX_AGE_DAYS)
 
-    # Read columns B (URL formula) and E (Status), starting from row 2
+    # Read columns B (URL formula), E (Status) and H (Posted), starting from row 2
     b_col = ws.get("B2:B5000", value_render_option="FORMULA")
     e_col = ws.get("E2:E5000")
+    h_col = ws.get("H2:H5000")
 
-    updates = []
-    checked = closed = skipped = unknown = 0
+    def cell_at(col, i):
+        return str(col[i][0]).strip() if i < len(col) and col[i] else ""
 
-    for i, (b_row, e_row) in enumerate(zip(b_col, e_col)):
+    pending = []   # closed URLs not yet written to the sheet
+    checked = closed = skipped = unknown = too_old = 0
+    stopped_early = False
+
+    def save():
+        if pending:
+            ws.batch_update(closed_updates_for(ws, pending))
+            print(f"    ✓ Saved {len(pending)} Closed to the sheet")
+            pending.clear()
+
+    for i, b_row in enumerate(b_col):
         sheet_row = i + 2  # 1-indexed; row 1 is header
 
         # Only check rows with Status = "Open"
-        status = e_row[0].strip() if e_row else ""
-        if status != "Open":
+        if cell_at(e_col, i) != "Open":
             continue
+
+        # Skip old postings (rows without a readable date are still checked)
+        try:
+            if datetime.strptime(cell_at(h_col, i), "%m/%d/%Y") < cutoff:
+                too_old += 1
+                continue
+        except ValueError:
+            pass
 
         # Extract LinkedIn URL from HYPERLINK formula
         b_val = b_row[0] if b_row else ""
@@ -174,12 +202,18 @@ def main():
         if "mba-exchange.com" in url:
             continue
 
+        if time.monotonic() - started > TIME_BUDGET_MIN * 60:
+            stopped_early = True
+            print(f"\n[stop] Time budget of {TIME_BUDGET_MIN} min reached — "
+                  f"remaining rows will be checked next week.")
+            break
+
         print(f"  Checking row {sheet_row}: {url[:70]}...")
         checked += 1
 
         status, reason = check_status(url)
         if status == "closed":
-            updates.append(url)
+            pending.append(url)
             print(f"    → CLOSED ({reason})")
             closed += 1
         elif status == "unknown":
@@ -189,16 +223,22 @@ def main():
             print(f"    → Still open")
             skipped += 1
 
+        if checked % SAVE_EVERY == 0:
+            save()
+
         time.sleep(REQUEST_SLEEP)
 
-    # Batch-write all status updates at once (rows looked up now, see closed_updates_for)
-    if updates:
-        ws.batch_update(closed_updates_for(ws, updates))
+    # Write whatever is left (rows looked up now, see closed_updates_for)
+    save()
+    if closed:
         print(f"\n✓ Marked {closed} jobs as Closed (out of {checked} checked).")
     else:
         print(f"\nAll {checked} checked jobs are still open.")
 
-    print(f"Summary: {checked} checked | {closed} closed | {skipped} open | {unknown} unknown")
+    print(f"Summary: {checked} checked | {closed} closed | {skipped} open | {unknown} unknown"
+          f" | {too_old} skipped (posted > {MAX_AGE_DAYS} days ago)")
+    if stopped_early:
+        print(f"::warning::Stopped after {TIME_BUDGET_MIN} min; not every Open job was checked.")
     if checked and unknown * 100 / checked > MAX_UNKNOWN_PCT:
         print(f"\n[error] {unknown}/{checked} jobs couldn't be checked "
               f"(> {MAX_UNKNOWN_PCT}%) — likely rate-limited. Failing run.")

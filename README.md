@@ -80,7 +80,7 @@ A role counts as MBA-targeted only if it is a **temporary internship** and is ai
 |---|---|---|
 | [`job_scraper.py`](job_scraper.py) | **Core.** LinkedIn scrape → filter → append | Daily, 5:00am PT |
 | [`scraper_mbaexchange.py`](scraper_mbaexchange.py) | Logged-in MBA-Exchange scrape with human-like browsing (stealth, random delays, natural typing and scrolling) | Daily, 5:30am PT |
-| [`check_closed.py`](check_closed.py) | Re-checks `Open` rows and marks expired postings `Closed` (handles 404s, LinkedIn redirects, MBA-Exchange closed pages). Retries rate-limited checks and fails the run if too many can't be completed | Weekly, Mon 7:00am PT |
+| [`check_closed.py`](check_closed.py) | Re-checks `Open` rows and marks expired postings `Closed` (handles 404s, LinkedIn redirects, MBA-Exchange closed pages). Retries rate-limited checks and fails the run if too many can't be completed. Checks jobs posted in the last 90 days, saves every 50 checks and stops cleanly at 5h so a slow run keeps what it found | Weekly, Mon 7:00am PT |
 | [`recheck_mba.py`](recheck_mba.py) | Re-runs the classifier on existing rows after prompt rules change | Manual |
 | [`backfill_keywords_90d.py`](backfill_keywords_90d.py) | One-off 90-day lookback for newly added keywords | Manual |
 | [`backfill_location_posted.py`](backfill_location_posted.py) | One-off fix to fill Location and Posted on older rows | Manual |

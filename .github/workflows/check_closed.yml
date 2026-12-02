@@ -8,6 +8,7 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 330    # script stops itself at 300; GitHub's hard limit is 360
     steps:
       - uses: actions/checkout@v4
 
