@@ -12,9 +12,13 @@ Signals that a job is closed:
   - Response contains "This job is no longer available"
   - Response contains "job has expired"
 
-Rate-limited / errored checks (429, 999, 5xx, network) are retried, then
-counted as "unknown" and left Open. The run fails if too many are unknown,
-so a blocked run can't pass silently.
+Pacing: one request every REQUEST_SLEEP seconds. A job LinkedIn rate-limits
+(429/999) is moved to the end of the queue and tried once more; retrying the
+same link right away keeps getting blocked. If LinkedIn blocks
+MAX_LIMITED_IN_A_ROW jobs in a row, the run saves what it has and fails.
+Server errors (5xx, network) are retried. Jobs that still can't be checked
+are "unknown" and left Open; the run fails if too many are unknown, so a
+blocked run can't pass silently.
 
 Long runs: only jobs posted in the last MAX_AGE_DAYS are checked, results are
 saved every SAVE_EVERY checks, and the run stops cleanly after TIME_BUDGET_MIN
@@ -26,6 +30,7 @@ import os
 import re
 import sys
 import time
+from collections import deque
 from datetime import datetime, timedelta
 
 import gspread
@@ -36,11 +41,14 @@ from google.oauth2.service_account import Credentials
 
 SHEET_ID       = "1M5SaGYmAFZAbtxCYwDRz68jXddnBlcvuZNbhnSKFIg8"
 SHEET_TAB      = "Sheet1"
-REQUEST_SLEEP  = 3      # seconds between URL checks (be polite to LinkedIn)
+REQUEST_SLEEP  = 20     # seconds between URL checks; at 3s LinkedIn blocked every other job
 REQUEST_TIMEOUT = 10    # seconds
-RETRY_STATUSES  = {429, 999, 500, 502, 503, 504}  # 999 = LinkedIn bot block
-MAX_RETRIES     = 3
+LIMITED_STATUSES = {429, 999}           # 999 = LinkedIn bot block
+RETRY_STATUSES  = {500, 502, 503, 504}  # server errors: retried in place
+MAX_RETRIES     = 2
 RETRY_BACKOFF   = 30    # seconds, multiplied by attempt number
+MAX_LIMITED_IN_A_ROW = 5  # LinkedIn is blocking the run: stop instead of burning hours
+MAX_CHECKS      = int(os.environ.get("MAX_CHECKS") or 0)  # 0 = no limit (manual test runs set it)
 MAX_UNKNOWN_PCT = 10    # fail the run if more than this % couldn't be checked
 MAX_AGE_DAYS    = 90    # skip jobs posted longer ago than this (column H)
 SAVE_EVERY      = 50    # write "Closed" results to the sheet every N checks
@@ -88,7 +96,8 @@ def get_worksheet() -> gspread.Worksheet:
 def check_status(url: str) -> tuple[str, str]:
     """
     Return (status, reason) for a job URL, where status is
-    "closed", "open", or "unknown" (couldn't get a usable response).
+    "closed", "open", "limited" (LinkedIn rate limit; the caller retries later)
+    or "unknown" (couldn't get a usable response).
 
     Detection signals:
       1. HTTP 404
@@ -105,6 +114,8 @@ def check_status(url: str) -> tuple[str, str]:
         except Exception as e:
             reason = f"request failed ({e})"
             continue
+        if resp.status_code in LIMITED_STATUSES:
+            return "limited", f"HTTP {resp.status_code}"
         if resp.status_code in RETRY_STATUSES:
             reason = f"HTTP {resp.status_code}"
             continue
@@ -166,8 +177,8 @@ def main():
         return str(col[i][0]).strip() if i < len(col) and col[i] else ""
 
     pending = []   # closed URLs not yet written to the sheet
-    checked = closed = skipped = unknown = too_old = 0
-    stopped_early = False
+    closed = skipped = unknown = too_old = 0
+    stop_reason = ""
 
     def save():
         if pending:
@@ -175,6 +186,7 @@ def main():
             print(f"    ✓ Saved {len(pending)} Closed to the sheet")
             pending.clear()
 
+    queue = deque()   # (sheet_row, url) of Open LinkedIn jobs to check, newest first
     for i, b_row in enumerate(b_col):
         sheet_row = i + 2  # 1-indexed; row 1 is header
 
@@ -202,34 +214,53 @@ def main():
         if "mba-exchange.com" in url:
             continue
 
+        queue.append((sheet_row, url))
+
+    print(f"Open jobs to check: {len(queue)} ({too_old} Open jobs posted > {MAX_AGE_DAYS} days ago skipped)\n")
+
+    retried = set()
+    requests_made = limited_in_a_row = 0
+    while queue:
         if time.monotonic() - started > TIME_BUDGET_MIN * 60:
-            stopped_early = True
-            print(f"\n[stop] Time budget of {TIME_BUDGET_MIN} min reached — "
-                  f"remaining rows will be checked next week.")
+            stop_reason = f"time budget of {TIME_BUDGET_MIN} min reached"
+            break
+        if MAX_CHECKS and requests_made >= MAX_CHECKS:
+            stop_reason = f"MAX_CHECKS={MAX_CHECKS} reached (test run)"
             break
 
+        sheet_row, url = queue.popleft()
         print(f"  Checking row {sheet_row}: {url[:70]}...")
-        checked += 1
+        requests_made += 1
 
         status, reason = check_status(url)
-        if status == "closed":
+        limited_in_a_row = limited_in_a_row + 1 if status == "limited" else 0
+        if status == "limited" and url not in retried:
+            retried.add(url)
+            queue.append((sheet_row, url))
+            print(f"    → RATE-LIMITED ({reason}) — will retry at the end")
+        elif status == "closed":
             pending.append(url)
             print(f"    → CLOSED ({reason})")
             closed += 1
-        elif status == "unknown":
+        elif status in ("unknown", "limited"):
             print(f"    → UNKNOWN ({reason}) — left Open")
             unknown += 1
         else:
             print(f"    → Still open")
             skipped += 1
 
-        if checked % SAVE_EVERY == 0:
+        if requests_made % SAVE_EVERY == 0:
             save()
+
+        if limited_in_a_row >= MAX_LIMITED_IN_A_ROW:
+            stop_reason = f"LinkedIn blocked {limited_in_a_row} checks in a row"
+            break
 
         time.sleep(REQUEST_SLEEP)
 
     # Write whatever is left (rows looked up now, see closed_updates_for)
     save()
+    checked = closed + skipped + unknown
     if closed:
         print(f"\n✓ Marked {closed} jobs as Closed (out of {checked} checked).")
     else:
@@ -237,8 +268,11 @@ def main():
 
     print(f"Summary: {checked} checked | {closed} closed | {skipped} open | {unknown} unknown"
           f" | {too_old} skipped (posted > {MAX_AGE_DAYS} days ago)")
-    if stopped_early:
-        print(f"::warning::Stopped after {TIME_BUDGET_MIN} min; not every Open job was checked.")
+    if stop_reason:
+        print(f"::warning::Stopped early ({stop_reason}); {len(queue)} Open jobs not checked this run.")
+    if stop_reason.startswith("LinkedIn blocked"):
+        print("\n[error] LinkedIn is blocking this run. Results so far are saved. Failing run.")
+        sys.exit(1)
     if checked and unknown * 100 / checked > MAX_UNKNOWN_PCT:
         print(f"\n[error] {unknown}/{checked} jobs couldn't be checked "
               f"(> {MAX_UNKNOWN_PCT}%) — likely rate-limited. Failing run.")

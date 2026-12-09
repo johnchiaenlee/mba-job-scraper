@@ -4,6 +4,10 @@ on:
   schedule:
     - cron: "0 14 * * 1"   # Every Monday at 6am PDT (14:00 UTC)
   workflow_dispatch:         # Allow manual trigger too
+    inputs:
+      max_checks:
+        description: "Stop after this many checks (0 = no limit; e.g. 40 for a quick test)"
+        default: "0"
 
 jobs:
   check:
@@ -22,4 +26,5 @@ jobs:
       - name: Check for closed jobs
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          MAX_CHECKS: ${{ inputs.max_checks }}
         run: python check_closed.py
