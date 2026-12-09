@@ -15,7 +15,8 @@ Signals that a job is closed:
 Pacing: one request every REQUEST_SLEEP seconds. A job LinkedIn rate-limits
 (429/999) is moved to the end of the queue and tried once more; retrying the
 same link right away keeps getting blocked. If LinkedIn blocks
-MAX_LIMITED_IN_A_ROW jobs in a row, the run saves what it has and fails.
+MAX_LIMITED_IN_A_ROW jobs in a row, the run pauses COOLDOWN_MIN; after
+MAX_COOLDOWNS pauses it saves what it has and fails.
 Server errors (5xx, network) are retried. Jobs that still can't be checked
 are "unknown" and left Open; the run fails if too many are unknown, so a
 blocked run can't pass silently.
@@ -47,7 +48,9 @@ LIMITED_STATUSES = {429, 999}           # 999 = LinkedIn bot block
 RETRY_STATUSES  = {500, 502, 503, 504}  # server errors: retried in place
 MAX_RETRIES     = 2
 RETRY_BACKOFF   = 30    # seconds, multiplied by attempt number
-MAX_LIMITED_IN_A_ROW = 5  # LinkedIn is blocking the run: stop instead of burning hours
+MAX_LIMITED_IN_A_ROW = 5  # this many blocks in a row → pause, then carry on
+COOLDOWN_MIN    = 10      # length of that pause
+MAX_COOLDOWNS   = 3       # still blocked after this many pauses → stop and fail
 MAX_CHECKS      = int(os.environ.get("MAX_CHECKS") or 0)  # 0 = no limit (manual test runs set it)
 MAX_UNKNOWN_PCT = 10    # fail the run if more than this % couldn't be checked
 MAX_AGE_DAYS    = 90    # skip jobs posted longer ago than this (column H)
@@ -219,7 +222,7 @@ def main():
     print(f"Open jobs to check: {len(queue)} ({too_old} Open jobs posted > {MAX_AGE_DAYS} days ago skipped)\n")
 
     retried = set()
-    requests_made = limited_in_a_row = 0
+    requests_made = limited_in_a_row = cooldowns = 0
     while queue:
         if time.monotonic() - started > TIME_BUDGET_MIN * 60:
             stop_reason = f"time budget of {TIME_BUDGET_MIN} min reached"
@@ -253,8 +256,17 @@ def main():
             save()
 
         if limited_in_a_row >= MAX_LIMITED_IN_A_ROW:
-            stop_reason = f"LinkedIn blocked {limited_in_a_row} checks in a row"
-            break
+            if cooldowns >= MAX_COOLDOWNS:
+                stop_reason = (f"LinkedIn blocked {limited_in_a_row} checks in a row "
+                               f"after {cooldowns} pauses")
+                break
+            cooldowns += 1
+            limited_in_a_row = 0
+            save()
+            print(f"    … {MAX_LIMITED_IN_A_ROW} blocked in a row — pausing {COOLDOWN_MIN} min "
+                  f"({cooldowns}/{MAX_COOLDOWNS})")
+            time.sleep(COOLDOWN_MIN * 60)
+            continue
 
         time.sleep(REQUEST_SLEEP)
 
